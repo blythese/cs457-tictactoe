@@ -68,6 +68,7 @@ class Player:
         self.symbol = "X" if role == "Player_1" else "O"
         self.send_lock = threading.Lock()
         self.closed = False
+        self.deadline = None
 
     def send(self, message: dict) -> bool:
         """Serialize writes so concurrent server events cannot interleave."""
@@ -106,6 +107,7 @@ class GameServer:
         self.active_player = "Player_1"
         self.state = "INIT"
         self.game_over = False
+        self.grace = 60
         self.scores = {"Player_1": 0, "Player_2": 0}
 
     def transition(self, new_state: str):
@@ -123,6 +125,16 @@ class GameServer:
     def register(self, player: Player) -> bool:
         """Register a CONNECT request; return False if the room is full."""
         with self.lock:
+            old = next((p for p in self.players.values() if p.alias == player.alias), None)
+            if old is not None:
+                if old.deadline is None or time.monotonic() >= old.deadline:
+                    self.send_error(player, "INVALID_PLAYER", "Alias unavailable.", "CONNECT")
+                    return False
+                player.role, player.symbol = old.role, old.symbol
+                self.players[player.role] = player
+                logging.info("STATE_RESUME %s board=%s scores=%s turn=%s", player.alias, self.board, self.scores, self.active_player)
+                self.state_update("STATE_RESUME")
+                return True
             if self.game_over or len(self.players) >= 2:
                 self.send_error(
                     player, "INVALID_PLAYER", "The game room is full.",
@@ -160,16 +172,20 @@ class GameServer:
                          p1.alias, p2.alias)
             return True
 
-    def state_update(self):
+    def state_update(self, kind="STATE_UPDATE"):
         payload = {
             "board": list(self.board),
+            "player_1": self.players["Player_1"].alias if "Player_1" in self.players else None,
+            "player_2": self.players["Player_2"].alias if "Player_2" in self.players else None,
+            "paused": any(p.deadline is not None for p in self.players.values()),
+            "game_over": self.game_over,
             "score_player_1": self.scores["Player_1"],
             "score_player_2": self.scores["Player_2"],
             "active_player": self.active_player,
             "symbol_player_1": "X",
             "symbol_player_2": "O",
         }
-        message = make_message("STATE_UPDATE", payload=payload)
+        message = make_message(kind, payload=payload)
         for player in list(self.players.values()):
             player.send(message)
 
@@ -210,6 +226,10 @@ class GameServer:
                 code = "UNKNOWN_MSG_TYPE" if isinstance(msg_type, str) else "INVALID_MESSAGE"
                 self.send_error(player, code, "Expected a MOVE message.",
                                 str(msg_type))
+                return
+
+            if any(p.deadline is not None for p in self.players.values()):
+                self.send_error(player, "GAME_PAUSED", "Waiting for reconnect.", "MOVE")
                 return
 
             if self.game_over or self.state != "PLAYER_TURN":
@@ -278,27 +298,38 @@ class GameServer:
         with self.lock:
             if self.players.get(player.role) is not player:
                 return
-            was_active_game = len(self.players) == 2 and not self.game_over
-            del self.players[player.role]
-            logging.info("%s disconnected (%s).", player.alias, reason)
+            if len(self.players) == 2 and not self.game_over and reason != "QUIT":
+                if player.deadline is not None:
+                    return
+                player.deadline = time.monotonic() + self.grace
+                player.close()
+                logging.info("TEMPORARILY_DISCONNECTED %s; preserving board=%s scores=%s turn=%s for %s seconds", player.alias, self.board, self.scores, self.active_player, self.grace)
+                self.state_update()
+                timer = threading.Timer(self.grace, self.expire, args=(player,))
+                timer.daemon = True
+                timer.start()
+                return
+            self.remove(player)
 
-            if was_active_game:
-                opponent_role = (
-                    "Player_2" if player.role == "Player_1" else "Player_1"
-                )
-                opponent = self.players.get(opponent_role)
-                self.finish("FORFEIT", opponent_role, "FORFEIT")
-                if opponent is None:
-                    self.game_over = True
-            elif not self.players:
-                self.transition("CLEANUP")
+    def expire(self, player):
+        with self.lock:
+            if self.players.get(player.role) is player and player.deadline is not None:
+                logging.info("Grace period expired for %s", player.alias)
+                self.remove(player)
 
-            # Once both clients have left, prepare the room for another match.
-            if not self.players:
-                self.board = ["-"] * 9
-                self.active_player = "Player_1"
-                self.game_over = False
-                self.transition("WAITING_FOR_PLAYERS")
+    def remove(self, player):
+        del self.players[player.role]
+        player.close()
+        if len(self.players) == 1 and not self.game_over and self.state == "PLAYER_TURN":
+            opponent = next(iter(self.players.values()))
+            self.finish("FORFEIT", opponent.role if opponent.deadline is None else None, "FORFEIT")
+            if opponent.deadline is not None:
+                self.players.clear()
+        if not self.players:
+            self.board = ["-"] * 9
+            self.active_player = "Player_1"
+            self.game_over = False
+            self.transition("WAITING_FOR_PLAYERS")
 
 
 def read_messages(sock: socket.socket):
@@ -370,6 +401,7 @@ def client_worker(conn: socket.socket, address, game: GameServer):
             return
 
         conn.settimeout(None)
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
         for message in iterator:
             # Validate the common protocol envelope before dispatch.
             if (not isinstance(message.get("player_id"), str)

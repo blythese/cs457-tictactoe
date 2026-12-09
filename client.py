@@ -101,7 +101,7 @@ def prompt_move(sock, alias):
         try:
             entry = input("Your Turn - enter row,col (1-3), or q to quit: ").strip()
         except (EOFError, KeyboardInterrupt):
-            entry = "q"
+            raise KeyboardInterrupt
         if entry.lower() in ("q", "quit", "exit"):
             send_message(sock, make_message(
                 "DISCONNECT", alias, {"reason": "QUIT"}
@@ -135,6 +135,7 @@ def main():
         "-p", "--port", required=True, type=valid_port,
         help="server TCP port (1024-65535)"
     )
+    parser.add_argument("-a", "--alias", help="Reuse the same alias to reconnect")
     args = parser.parse_args()
 
     # Required DNS behavior: resolve hostnames and handle DNS failures cleanly.
@@ -157,7 +158,7 @@ def main():
         sys.exit(1)
 
     print(f"Connected to {args.hostname} ({server_ip}) on port {args.port}.")
-    alias = input("Enter your player name (1-32 characters): ").strip()
+    alias = args.alias or input("Enter your player name (1-32 characters): ").strip()
     while not 1 <= len(alias) <= 32:
         alias = input("Name must be 1-32 characters. Enter player name: ").strip()
 
@@ -181,18 +182,41 @@ def main():
     board = ["-"] * 9
     can_move = False
     game_started = False
+    pending = False
+    inputs = queue.Queue()
+    def read_input():
+        try:
+            inputs.put(input("Your Turn - enter row,col (1-3), or q to quit: ").strip())
+        except EOFError:
+            inputs.put("q")
 
     try:
         while True:
-            if can_move:
-                can_move = False
-                if not prompt_move(sock, alias):
-                    print("You left the game.")
+            if can_move and not pending:
+                pending = True
+                threading.Thread(target=read_input, daemon=True).start()
+            try:
+                entry = inputs.get_nowait()
+            except queue.Empty:
+                pass
+            else:
+                pending = False
+                if entry.lower() in ("q", "quit", "exit"):
+                    send_message(sock, make_message("DISCONNECT", alias, {"reason": "QUIT"}))
                     break
-                continue
+                if can_move:
+                    try:
+                        row, col = map(int, entry.split(","))
+                        if not (1 <= row <= 3 and 1 <= col <= 3):
+                            raise ValueError
+                    except ValueError:
+                        print("Invalid input; use row,col from 1-3.")
+                    else:
+                        send_message(sock, make_message("MOVE", alias, {"row": row-1, "col": col-1}))
+                        can_move = False
 
             try:
-                message = events.get(timeout=0.5)
+                message = events.get(timeout=0.1)
             except queue.Empty:
                 continue
 
@@ -224,7 +248,12 @@ def main():
                     can_move = True
                 else:
                     print("Waiting for Player 1...")
-            elif msg_type == "STATE_UPDATE":
+            elif msg_type in ("STATE_UPDATE", "STATE_RESUME"):
+                if msg_type == "STATE_RESUME":
+                    print("[STATE_RESUME] Restored server state.")
+                    role = "Player_1" if alias == payload.get("player_1") else "Player_2"
+                    game_started = True
+                can_move = False
                 board = payload.get("board", board)
                 display_board(board)
                 print("Score: Player 1 (X) = "
@@ -232,7 +261,9 @@ def main():
                       "Player 2 (O) = "
                       f"{payload.get('score_player_2', 0)}")
                 active = payload.get("active_player")
-                if active == role:
+                if payload.get("paused"):
+                    print("[TEMPORARILY_DISCONNECTED] Game paused until reconnect.")
+                elif active == role:
                     print("Your Turn.")
                     can_move = True
                 else:
@@ -263,12 +294,6 @@ def main():
                 break
     except (KeyboardInterrupt, OSError) as exc:
         print(f"\n[INFO] Client stopping: {exc}")
-        try:
-            send_message(sock, make_message(
-                "DISCONNECT", alias, {"reason": "QUIT"}
-            ))
-        except OSError:
-            pass
     finally:
         try:
             sock.shutdown(socket.SHUT_RDWR)
